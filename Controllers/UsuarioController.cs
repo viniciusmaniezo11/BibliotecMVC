@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using BibliotecMVC.Data;
 using BibliotecMVC.Models;
 using BibliotecMVC.ViewModels;
@@ -6,6 +7,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.IdentityModel.Logging;
 
 namespace BibliotecMVC.Controllers;
 
@@ -198,8 +200,8 @@ public class UsuarioController : Controller
                 .ThenInclude(a => a!.IdCursoNavigation) //* Carrega um relacionamento direto da entidade incluida anteriormente (Aluno). A exclamação indica que não será nulo
             .Include(u => u.Administrador)
             .AsQueryable(); //* Ele permite construir a consulta antes de executa-la, pois possibilita adicionar filtros, ordenações e etc antes da busca no DB.
-        
-        if(!string.IsNullOrWhiteSpace(busca)) //* Valida se não há nada escrito, se houve irá procura por email, nome ou curso
+
+        if (!string.IsNullOrWhiteSpace(busca)) //* Valida se não há nada escrito, se houve irá procura por email, nome ou curso
         {
             consulta = consulta.Where(u =>
                 u.Nome.Contains(busca) ||
@@ -208,7 +210,7 @@ public class UsuarioController : Controller
             );
         }
 
-        if(idCurso.HasValue) //* Filtra pelo curso selecionado.
+        if (idCurso.HasValue) //* Filtra pelo curso selecionado.
         {
             consulta = consulta.Where(u => //* Valida se IdCurso tem valor e se tiver valida se o IdAluno é igual do IdCurso e faz uma consulta 
                 u.Aluno != null &&
@@ -216,23 +218,23 @@ public class UsuarioController : Controller
             );
         }
 
-        if(tipoUsuario == "Aluno") //* Filtra pelo tipo de usuário.
+        if (tipoUsuario == "Aluno") //* Filtra pelo tipo de usuário.
         {
             consulta = consulta.Where(u => u.Aluno != null);
         }
-        else if(tipoUsuario == "Administrador")
+        else if (tipoUsuario == "Administrador")
         {
             consulta = consulta.Where(u => u.Administrador != null);
         }
 
-        if(excluido.HasValue) //* Filtra pelo status do usuário.
+        if (excluido.HasValue) //* Filtra pelo status do usuário.
         {
             consulta = consulta.Where(u => u.Excluido == excluido.Value);
         }
 
         await CarregarCursos(); //* Carrega os cursos disponiveis para o filtro.
 
-        ViewBag.Busca =  busca; //* Mantém os valores preenchidos nos campos de busca e filtros.
+        ViewBag.Busca = busca; //* Mantém os valores preenchidos nos campos de busca e filtros.
         ViewBag.IdCurso = idCurso;
         ViewBag.TipoUsuario = tipoUsuario;
         ViewBag.Excluido = excluido;
@@ -242,5 +244,221 @@ public class UsuarioController : Controller
             .ToListAsync();
 
         return View(usuarios); //* Retorna a visualização da index(listagem de usuarios), com os usuários encontrados(com filtro ou não)
+    }
+
+    [HttpPost]
+    public async Task<IActionResult> Excluir(int id)
+    {
+        var idUsuarioLogado = User.FindFirstValue(ClaimTypes.NameIdentifier); //* Obtem o ID do usuário autenticado.
+
+        if (idUsuarioLogado == id.ToString()) //* Caso o usuário logado tente excluir sua propria conta.
+        {
+            TempData["Erro"] = "Você não pode excluir sua propria conta.";
+            return RedirectToAction("Index");
+        }
+
+        var usuario = await _context.Usuario.FirstOrDefaultAsync(u => u.IdUsuario == id); //* Verifica se o id do usuário é igual ao id passado, caso seja atribui o valor
+
+        if (usuario == null) //* Verifica se o usuário existe
+        {
+            return NotFound();
+        }
+
+        usuario.Excluido = true; //* Realiza a exclusão lógica
+
+        await _context.SaveChangesAsync(); //* Salva as mudanças no banco
+
+        TempData["Sucesso"] = "Usuário excluido com sucesso"; //* Informa o sucesso
+
+        return RedirectToAction("Index");
+    }
+
+    [HttpGet]
+    public async Task<IActionResult> Editar(int id) //* Carrega o formulario de edição do usuário. 
+    {
+        var usuario = await _context.Usuario //* Busca o usuário e seus relacionamentos
+            .Include(u => u.Aluno)
+            .Include(u => u.Administrador)
+            .FirstOrDefaultAsync(u => u.IdUsuario == id);
+
+        if (usuario == null) //* Checa se o usuário existe
+        {
+            return NotFound();
+        }
+
+        await CarregarCursos();
+
+        var model = new EditarUsuarioViewModel //* Faz com que na hora de abrir a tela de editar ele já venha com as informações preenchidas
+        {
+            IdUsuario = usuario.IdUsuario,
+            Nome = usuario.Nome,
+            Email = usuario.Email,
+            CaminhoFoto = usuario.CaminhoFoto,
+
+            TipoUsuario = usuario.Administrador != null
+                ? "Administrador"
+                : "Aluno",
+
+            Celular = usuario.Aluno?.Celular,
+            DataNascimento = usuario.Aluno?.DataNascimento,
+            Matricula = usuario.Aluno?.Matricula,
+            IdCurso = usuario.Aluno?.IdCurso,
+            NIF = usuario.Administrador?.NIF
+        };
+
+        return View(model);
+    }
+
+    [HttpPost]
+    public async Task<IActionResult> Editar(EditarUsuarioViewModel model)
+    {
+        var usuario = await _context.Usuario //* Busca o usuário e seus relacionamentos
+            .Include(u => u.Aluno)
+            .Include(u => u.Administrador)
+            .FirstOrDefaultAsync(u => u.IdUsuario == model.IdUsuario);
+
+        if (usuario == null) //* Checa se o usuário existe
+        {
+            return NotFound();
+        }
+
+        model.TipoUsuario = usuario.Administrador != null //* Obtem o tipo de usuário diretamente do banco
+            ? "Administrador"
+            : "Aluno";
+
+        model.CaminhoFoto = usuario.CaminhoFoto; //* Mantém o caminho da foto atual
+
+        bool emailExiste = await _context.Usuario //* Verifica se o email pertence a outro usuário.
+            .AnyAsync(u =>
+                u.Email == model.Email &&
+                u.IdUsuario != model.IdUsuario
+            );
+
+        if (emailExiste)
+        {
+            ModelState.AddModelError("Email", "Este e-mail já está cadastrado");
+        }
+
+        if (usuario.Aluno != null) //* Verificação do aluno.
+        {
+            if (string.IsNullOrWhiteSpace(model.Matricula))
+            {
+                ModelState.AddModelError("Matricula", "Informe a matrícula.");
+            }
+            else
+            {
+                bool matriculaExiste = await _context.Aluno //* Verifica se a matricula pertence a outro aluno.
+                    .AnyAsync(a =>
+                        a.Matricula == model.Matricula &&
+                        a.IdAluno != model.IdUsuario
+                    );
+
+                if (matriculaExiste)
+                {
+                    ModelState.AddModelError("Matricula", "Esta matricula já está cadastrada");
+                }
+            }
+
+            if (!model.DataNascimento.HasValue)
+            {
+                ModelState.AddModelError("DataNascimento", "Data de nascimento inválida");
+            }
+            else if (model.DataNascimento.Value >= DateOnly.FromDateTime(DateTime.Now))
+            {
+                ModelState.AddModelError("DataNascimento", "Data de nascimento inválida");
+            }
+
+            bool cursoExiste = await _context.Curso.AnyAsync(c => c.IdCurso == model.IdCurso);
+
+            if (!cursoExiste)
+            {
+                ModelState.AddModelError("IdCurso", "Selecione um curso válido.");
+            }
+        }
+
+        if (usuario.Administrador != null) //* Verificação do administrador.
+        {
+            if (string.IsNullOrWhiteSpace(model.NIF))
+            {
+                ModelState.AddModelError("NIF", "Informe o NIF");
+            }
+            else
+            {
+                bool nifExiste = await _context.Administrador //* Verifica se o NIF pertence a outro administrador.
+                    .AnyAsync(a =>
+                        a.NIF == model.NIF &&
+                        a.IdAdministrador != model.IdUsuario
+                    );
+
+                if (nifExiste)
+                {
+                    ModelState.AddModelError("NIF", "Este NIF já está cadastrado");
+                }
+            }
+        }
+
+        if (model.Foto != null)
+        {
+            var extensao = Path.GetExtension(model.Foto.FileName).ToLower();
+
+            string[] extensoesPermitidas = { ".jpg", ".jpeg", ".png", ".webp" };
+
+            if (!extensoesPermitidas.Contains(extensao))
+            {
+                ModelState.AddModelError("Foto", "formato de imagem inválido");
+            }
+        }
+
+        if (!ModelState.IsValid)
+        {
+            await CarregarCursos();
+            return View(model);
+        }
+
+        //* Atualiza os dados do usuário
+        usuario.Nome = model.Nome;
+        usuario.Email = model.Email;
+
+        if (!string.IsNullOrWhiteSpace(model.Senha))
+        {
+            usuario.Senha = _passwordHasher.HashPassword(usuario, model.Senha);
+        }
+
+        if (usuario.Aluno != null) //* Atualiza os dados do aluno.
+        {
+            usuario.Aluno.Celular = model.Celular;
+            usuario.Aluno.DataNascimento = model.DataNascimento!.Value;
+            usuario.Aluno.Matricula = model.Matricula!;
+            usuario.Aluno.IdCurso = model.IdCurso!.Value;
+        }
+
+        if (usuario.Administrador != null) //* Atualiza os dados do administrador
+        {
+            usuario.Administrador.NIF = model.NIF!;
+        }
+
+        if (model.Foto != null)
+        {
+            var pasta = Path.Combine(_environment.WebRootPath, "imgs", "usuarios");
+
+            Directory.CreateDirectory(pasta);
+
+            var extensao = Path.GetExtension(model.Foto.FileName).ToLower();
+            var nomeArquivo = Guid.NewGuid().ToString() + extensao;
+
+            var caminho = Path.Combine(pasta, nomeArquivo);
+
+            using (var stream = new FileStream(caminho, FileMode.Create))
+            {
+                await model.Foto.CopyToAsync(stream);
+            }
+
+            usuario.CaminhoFoto = "/imgs/usuarios/" + nomeArquivo;
+
+        }
+
+        await _context.SaveChangesAsync(); //* Salva as alterações na DB
+        TempData["Sucesso"] = "Usuário atualizado com sucesso";
+        return RedirectToAction("Index");
     }
 }
